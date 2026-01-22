@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Mortar Calculator</title>
+<style>
+  body { font-family: Arial, sans-serif; text-align: center; background: #f0f0f0; }
+  canvas { border: 1px solid black; cursor: crosshair; }
+  button { margin: 5px; padding: 8px 12px; }
+  #info { margin-top: 10px; font-weight: bold; }
+</style>
+</head>
+<body>
+
+<h2>Mortar Calculator</h2>
+<input type="file" id="mapInput" accept="image/*"><br>
+<canvas id="mapCanvas" width="1000" height="700"></canvas><br>
+<button id="recalibrate">Recalibrate</button>
+<button id="deletePOS">Delete POS</button>
+<button id="resetMap">Reset Map</button>
+
+<div id="info">Upload a map to start.</div>
+
+<script>
+const canvas = document.getElementById('mapCanvas');
+const ctx = canvas.getContext('2d');
+const infoDiv = document.getElementById('info');
+
+let img = new Image();
+let points = [];
+let pixelsPerStudX = null;
+let pixelsPerStudY = null;
+let mode = "calibrate_x"; 
+const METERS_PER_STUD = 0.28;
+const MIN_RANGE = 137;
+const DIVISOR = 27.4;
+let currentMapName = null;
+
+// ----- Zoom & Pan -----
+let scale = 1;
+let offsetX = 0;
+let offsetY = 0;
+let isPanning = false;
+let startPan = {x:0, y:0};
+
+// ----- Map Upload -----
+document.getElementById('mapInput').addEventListener('change', e => {
+    const file = e.target.files[0];
+    if (!file) return;
+    currentMapName = file.name;
+    const reader = new FileReader();
+    reader.onload = function(ev) {
+        img.src = ev.target.result;
+    };
+    reader.readAsDataURL(file);
+});
+
+// ----- Draw Map & Overlays -----
+function redraw(targetPoint=null, distance=null, adjustment=null, azimuth=null, elevation=null) {
+    ctx.setTransform(scale,0,0,scale,offsetX,offsetY); 
+    ctx.clearRect(-offsetX/scale, -offsetY/scale, canvas.width/scale, canvas.height/scale);
+    if (!img.complete) return;
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+    points.forEach((p,i) => {
+        ctx.fillStyle = 'red';
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 5/scale, 0, 2*Math.PI);
+        ctx.fill();
+
+        if (i===0 && mode==="measure" && pixelsPerStudX && pixelsPerStudY) {
+            const avgPixelsPerStud = (pixelsPerStudX + pixelsPerStudY)/2;
+            const radius = MIN_RANGE / METERS_PER_STUD * avgPixelsPerStud;
+            ctx.fillStyle = 'rgba(0,0,255,0.1)';
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, radius, 0, 2*Math.PI);
+            ctx.fill();
+        }
+    });
+
+    if (targetPoint && points[0]) {
+        ctx.strokeStyle = 'red';
+        ctx.lineWidth = 2/scale;
+        ctx.beginPath();
+        ctx.moveTo(points[0].x, points[0].y);
+        ctx.lineTo(targetPoint.x, targetPoint.y);
+        ctx.stroke();
+
+        const text = `${distance.toFixed(1)}m | Adj: ${adjustment.toFixed(1)} | Az: ${azimuth.toFixed(1)}° | Elev: ${elevation.toFixed(1)}`;
+        const midX = (points[0].x + targetPoint.x)/2 + 10/scale;
+        const midY = (points[0].y + targetPoint.y)/2 - 10/scale;
+
+        ctx.font = `${16/scale}px Arial`;
+        ctx.fillStyle = 'black';
+        ctx.fillText(text, midX+1, midY+1);
+        ctx.fillStyle = 'white';
+        ctx.fillText(text, midX, midY);
+    }
+}
+
+// ----- Mortar Calculations -----
+function mortarAdjustment(dx, dy) {
+    const dxStuds = dx / pixelsPerStudX;
+    const dyStuds = dy / pixelsPerStudY;
+    const dxM = dxStuds * METERS_PER_STUD;
+    const dyM = dyStuds * METERS_PER_STUD;
+    const distance = Math.sqrt(dxM*dxM + dyM*dyM);
+    const adjustment = (distance - MIN_RANGE)/DIVISOR;
+    return [distance, adjustment];
+}
+
+// ----- Mouse Click -----
+canvas.addEventListener('click', e => {
+    const rect = canvas.getBoundingClientRect();
+    const x = (e.clientX - rect.left - offsetX)/scale;
+    const y = (e.clientY - rect.top - offsetY)/scale;
+
+    if (isPanning) return;
+    points.push({x, y});
+
+    if (mode.startsWith("calibrate") && points.length===2) {
+        const dx = Math.abs(points[1].x - points[0].x);
+        const dy = Math.abs(points[1].y - points[0].y);
+        if (mode==="calibrate_x") {
+            pixelsPerStudX = dx / 140;
+            mode = "calibrate_y";
+            infoDiv.innerText = "Horizontal calibrated. Click two points across vertical grid.";
+        } else if (mode==="calibrate_y") {
+            pixelsPerStudY = dy / 160;
+            mode = "measure";
+            infoDiv.innerText = "Calibration complete! Click POS then TARGET.";
+            localStorage.setItem(currentMapName, JSON.stringify({pixelsPerStudX, pixelsPerStudY}));
+        }
+        points = [];
+        redraw();
+        return;
+    }
+
+    if (mode==="measure" && points.length===2) {
+        const dx = points[1].x - points[0].x;
+        const dy = points[1].y - points[0].y;
+        const [distance, adjustment] = mortarAdjustment(Math.abs(dx), Math.abs(dy));
+        const azimuth = (Math.atan2(dx, -dy)*180/Math.PI + 360)%360;
+        const elevation = 85.25 - adjustment;
+
+        infoDiv.innerText = `Distance: ${distance.toFixed(2)}m | Adj: ${adjustment.toFixed(2)} | Az: ${azimuth.toFixed(2)}° | Elev: ${elevation.toFixed(2)}`;
+        redraw(points[1], distance, adjustment, azimuth, elevation);
+        points.splice(1,1);
+    } else {
+        redraw();
+    }
+});
+
+// ----- Zoom -----
+canvas.addEventListener('wheel', e => {
+    e.preventDefault();
+    const mouseX = e.offsetX;
+    const mouseY = e.offsetY;
+    const delta = e.deltaY > 0 ? 0.9 : 1.1;
+    offsetX = mouseX - (mouseX - offsetX)*delta;
+    offsetY = mouseY - (mouseY - offsetY)*delta;
+    scale *= delta;
+    redraw();
+});
+
+// ----- Pan -----
+canvas.addEventListener('mousedown', e => {
+    if (mode==="measure" && e.button===0) {
+        isPanning = true;
+        startPan = {x: e.clientX - offsetX, y: e.clientY - offsetY};
+    }
+});
+canvas.addEventListener('mousemove', e => {
+    if (isPanning) {
+        offsetX = e.clientX - startPan.x;
+        offsetY = e.clientY - startPan.y;
+        redraw();
+    }
+});
+canvas.addEventListener('mouseup', e => { isPanning = false; });
+canvas.addEventListener('mouseleave', e => { isPanning = false; });
+
+// ----- Buttons -----
+document.getElementById('recalibrate').addEventListener('click', () => {
+    mode = "calibrate_x";
+    points = [];
+    infoDiv.innerText = "Recalibration started. Click two points across horizontal grid.";
+});
+document.getElementById('deletePOS').addEventListener('click', () => {
+    if (points.length) {
+        points.splice(0,1);
+        infoDiv.innerText = "POS deleted. Place a new POS.";
+        redraw();
+    }
+});
+document.getElementById('resetMap').addEventListener('click', () => {
+    points = [];
+    mode = "calibrate_x";
+    pixelsPerStudX = null;
+    pixelsPerStudY = null;
+    offsetX = 0; offsetY = 0; scale = 1;
+    infoDiv.innerText = "Map reset. Re-upload or recalibrate.";
+    redraw();
+});
+
+// ----- Auto-fit map + load calibration -----
+img.onload = () => {
+    // Fit to canvas while keeping aspect ratio
+    const scaleX = canvas.width / img.width;
+    const scaleY = canvas.height / img.height;
+    scale = Math.min(scaleX, scaleY);
+    offsetX = (canvas.width - img.width*scale)/2;
+    offsetY = (canvas.height - img.height*scale)/2;
+
+    const saved = localStorage.getItem(currentMapName);
+    if (saved) {
+        const calib = JSON.parse(saved);
+        pixelsPerStudX = calib.pixelsPerStudX;
+        pixelsPerStudY = calib.pixelsPerStudY;
+        mode = "measure";
+        infoDiv.innerText = "Loaded saved calibration. Click POS then TARGET.";
+    } else {
+        mode = "calibrate_x";
+        infoDiv.innerText = "No calibration found. Click two points across horizontal grid.";
+    }
+    redraw();
+};
+</script>
+
+</body>
+</html>
